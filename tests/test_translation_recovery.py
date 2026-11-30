@@ -327,11 +327,11 @@ async def test_blocked_translation_still_delivers_and_commits_cursors(
     async def put_kv(key, data):
         previous = store.get(key, {})
         store[key] = copy.deepcopy(data)
-        if key == "twitter_subs":
-            if any(info["since_id"] != previous[user]["since_id"]
-                   for user, info in data.items()):
-                assert sent_text  # 预留翻译可先落盘，游标仍在送达后才能推进。
-                checkpoints.append(copy.deepcopy(data))
+        if key == "twitter_subs" and any(
+            info["since_id"] != previous[user]["since_id"] for user, info in data.items()
+        ):
+            assert sent_text  # 预留翻译可先落盘，游标仍在送达后才能推进。
+            checkpoints.append(copy.deepcopy(data))
 
     async def no_delay(_seconds):
         pass
