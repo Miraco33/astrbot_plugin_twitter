@@ -1,7 +1,9 @@
 """推文消息的拆分、发送、降级和集体转发服务。"""
 
 import asyncio
+from collections import OrderedDict
 from collections.abc import Callable
+from copy import deepcopy
 from dataclasses import dataclass
 from enum import Enum
 from time import perf_counter
@@ -18,6 +20,10 @@ from .platform_send_backoff import PlatformRateLimited, PlatformSendBackoff
 from .subscription_service import DeliveredTweet, RecentDelivery, SkippedTweet, SubscriptionService
 from .telegram_album_service import TelegramAlbumService
 from .tweet_message_service import TranslationCycleState, TweetMessageChain, TweetMessageService
+
+
+RETRY_TRANSLATION_CACHE_SIZE = 128
+TRANSLATED_FIELDS = ("translated_text", "translated_article", "translated_article_lead")
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,6 +114,9 @@ class TweetDeliveryService:
         self._collected_tweets: dict[str, list[CachedTweet]] = {}
         self._pending_retweet_seen: dict[str, set[str]] = {}
         self._collected_skips: list[SkippedTweet] = []
+        self._retry_translations: OrderedDict[
+            tuple[str, str], tuple[str | None, str, dict, dict]
+        ] = OrderedDict()
 
     @property
     def collective_enabled(self) -> bool:
@@ -498,6 +507,7 @@ class TweetDeliveryService:
         cycle: TranslationCycleState | None = None,
         *,
         pending_tweet_items: dict[str, list[dict]] | None = None,
+        retry_item: dict | None = None,
         include_retweets: bool = True,
     ) -> DeliveryResult:
         """正常返回成功摘要；中断时保存已完成结果，不推进游标。"""
@@ -507,7 +517,7 @@ class TweetDeliveryService:
         try:
             return await self._push_to_subscribers(
                 username, tweet_info, cycle, recent_deliveries, delivered_tweets, skipped_tweets,
-                include_retweets,
+                include_retweets, pending_tweet_items, retry_item,
             )
         except (Exception, asyncio.CancelledError):
             await self._save_interrupted_deliveries(
@@ -542,6 +552,8 @@ class TweetDeliveryService:
         delivered_tweets: list[DeliveredTweet],
         skipped_tweets: list[SkippedTweet],
         include_retweets: bool,
+        pending_tweet_items: dict[str, list[dict]] | None,
+        retry_item: dict | None,
     ) -> DeliveryResult:
         latest_subs = await self.subscriptions.get_all()
         if username not in latest_subs:
@@ -577,21 +589,6 @@ class TweetDeliveryService:
         first_umo = next(iter(subscribers), "")
         details_available = bool(tweet_info.get("status", True))
         translated_text, translate_model = None, None
-        if details_available:
-            translated_text, translate_model = await self.messages.maybe_translate(
-                tweet_info,
-                first_umo,
-                cycle=cycle,
-            )
-        if translate_model:
-            original_text = str(tweet_info.get("text") or "")
-            quote_text = str((tweet_info.get("quote") or {}).get("text") or "")
-            logger.info(
-                f"推文翻译完成 @{username}: "
-                f"模型={translate_model}, "
-                f"原文长度={len(original_text) + len(quote_text)}, "
-                f"译文长度={len(translated_text or '')}"
-            )
 
         had_target = False
         already_delivered = False
@@ -656,6 +653,10 @@ class TweetDeliveryService:
                     delivery_failed = True
                     continue
 
+            if not had_target:
+                translated_text, translate_model = await self._translate_for_delivery(
+                    username, tweet_info, first_umo, cycle, pending_tweet_items, retry_item,
+                )
             had_target = True
             if self.collective_enabled:
                 self._collected_tweets.setdefault(umo, []).append(
@@ -720,6 +721,65 @@ class TweetDeliveryService:
         return DeliveryResult(
             DeliveryState.DELIVERED, tuple(recent_deliveries), tuple(delivered_tweets), tuple(skipped_tweets)
         )
+
+    async def _translate_for_delivery(
+        self,
+        username: str,
+        tweet_info: dict,
+        umo: str,
+        cycle: TranslationCycleState | None,
+        pending_tweet_items: dict[str, list[dict]] | None,
+        retry_item: dict | None,
+    ) -> tuple[str | None, str | None]:
+        """自动推送只启动一次 LLM 翻译；补发沿用本次进程的译文或原文。"""
+        key = (username, str(tweet_info.get("tweet_id") or ""))
+        quote = tweet_info.get("quote") or {}
+        if (retry_item is not None and retry_item.get("llm_translation_attempted") is True
+                and self.messages.settings.translate_method != "x"):
+            for part in (tweet_info, quote):
+                for field in TRANSLATED_FIELDS:
+                    part.pop(field, None)
+            cached = self._retry_translations.get(key)
+            if not self.messages.settings.translate_enabled or not cached:
+                return None, None
+            self._retry_translations.move_to_end(key)
+            text, model, main_fields, quote_fields = cached
+            tweet_info.update(deepcopy(main_fields))
+            quote.update(deepcopy(quote_fields))
+            return text, model
+
+        llm_reserved = False
+
+        async def reserve_llm_translation() -> bool:
+            # 先落盘再调用 Provider，插件中断或重载后仍能识别已开始的翻译。
+            nonlocal llm_reserved
+            llm_reserved = await self.subscriptions.save_pending_deliveries(
+                (), pending_tweet_items=pending_tweet_items, reserve_llm=key,
+            )
+            return llm_reserved
+
+        if retry_item is None:
+            text, model = await self.messages.maybe_translate(tweet_info, umo, cycle=cycle)
+        else:
+            text, model = await self.messages.maybe_translate(
+                tweet_info, umo, cycle=cycle, before_llm=reserve_llm_translation,
+            )
+        if model and llm_reserved:
+            main_fields, quote_fields = (
+                deepcopy({field: part[field] for field in TRANSLATED_FIELDS if field in part})
+                for part in (tweet_info, quote)
+            )
+            self._retry_translations[key] = (text, model, main_fields, quote_fields)
+            self._retry_translations.move_to_end(key)
+            if len(self._retry_translations) > RETRY_TRANSLATION_CACHE_SIZE:
+                self._retry_translations.popitem(last=False)
+        if model:
+            logger.info(
+                f"推文翻译完成 @{username}: 模型={model}, "
+                f"原文长度={len(str(tweet_info.get('text') or '')) + len(str(quote.get('text') or ''))}, "
+                f"译文长度={len(text or '')}"
+            )
+        return text, model
 
     async def send_to_subscriber(
         self,

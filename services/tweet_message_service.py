@@ -246,6 +246,8 @@ class TweetMessageService:
         tweet_info: dict,
         umo: str,
         cycle: TranslationCycleState | None = None,
+        *,
+        before_llm: Callable[[], Awaitable[bool]] | None = None,
     ) -> tuple[str | None, str | None]:
         """正文、引用和重试共用总时限，保留超时前已完成的译文。"""
         quote = tweet_info.get("quote") or {}
@@ -261,7 +263,9 @@ class TweetMessageService:
 
         original_text = str(tweet_info.get("text") or "")
         quote_text = str(quote.get("text") or "")
-        if not (original_text.strip() or quote_text.strip()):
+        translate_main = self._has_translatable_text(original_text)
+        translate_quote = self._has_translatable_text(quote_text)
+        if not (translate_main or translate_quote):
             return None, None
 
         translated_text: str | None = None
@@ -279,13 +283,16 @@ class TweetMessageService:
             if cycle is not None and cycle.should_skip(provider_id):
                 skipped = True
                 return
-            if self._has_translatable_text(original_text):
+            if before_llm is not None and not await before_llm():
+                skipped = True
+                return
+            if translate_main:
                 main_translated, main_model = await self._translate_tweet_part(tweet_info, provider_id)
                 if main_model:
                     translated_text, translate_model = main_translated, main_model
                 else:
                     failed = True
-            if self._has_translatable_text(quote_text):
+            if translate_quote:
                 quote_translated, quote_model = await self._translate_tweet_part(quote, provider_id)
                 if quote_model:
                     quote["translated_text"] = quote_translated

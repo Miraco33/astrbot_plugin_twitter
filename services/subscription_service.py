@@ -556,15 +556,17 @@ class SubscriptionService:
         recent_deliveries: tuple[RecentDelivery, ...] = (),
         pending_tweet_items: dict[str, list[dict]] | None = None,
         skipped_tweets: tuple[SkippedTweet, ...] = (),
-    ) -> None:
+        reserve_llm: tuple[str, str] | None = None,
+    ) -> bool:
         """部分失败时一次写入成功会话的重试凭据和历史，不推进游标。
 
         pending_delivery_ids 是订阅配置的可选字段，旧 KV 缺失时视为空；
         pending_tweet_items 保存固定重试窗口的时间线元数据；轮询层限制
         接纳数量，窗口完成前不接纳新条目。仅保留尚未提交的条目。
+        reserve_llm 指定要预留的推主及推文，标记落盘并由本次取得时才返回 True。
         """
         if not delivered_tweets and not recent_deliveries and not pending_tweet_items and not skipped_tweets:
-            return
+            return False
         async with self._lock:
             subs = copy.deepcopy(await self.get_all())
 
@@ -576,6 +578,7 @@ class SubscriptionService:
                 return not cursor.isdigit() or int(tweet_id) > int(cursor)
 
             changed = False
+            llm_reserved = False
             for confirmations, field in ((delivered_tweets, "pending_delivery_ids"),
                                          (skipped_tweets, "pending_skip_ids")):
                 for confirmation in confirmations:
@@ -601,22 +604,29 @@ class SubscriptionService:
                     continue
                 author_info = subs[key]
                 pending_items = self.pending_tweet_items(author_info)
-                known_ids = {item["tweet_id"] for item in pending_items}
+                known_items = {str(item["tweet_id"]): item for item in pending_items}
                 for item in items:
                     # 旧孤立回执的元数据尚未恢复，保留原回执作为重试入口。
                     if item.get("metadata_missing"):
                         continue
                     tweet_id = str(item.get("tweet_id") or "")
-                    if tweet_id in known_ids or not is_uncommitted(username, tweet_id):
+                    if not is_uncommitted(username, tweet_id):
                         continue
-                    pending_items.append({
-                        "tweet_id": tweet_id,
-                        "username": str(item.get("username") or username),
-                        "is_retweet": bool(item.get("is_retweet")),
-                        "retweeter_username": str(item.get("retweeter_username") or ""),
-                        "retweeter_screen_name": str(item.get("retweeter_screen_name") or ""),
-                    })
-                    known_ids.add(tweet_id)
+                    if tweet_id not in known_items:
+                        saved_item = {
+                            "tweet_id": tweet_id,
+                            "username": str(item.get("username") or username),
+                            "is_retweet": bool(item.get("is_retweet")),
+                            "retweeter_username": str(item.get("retweeter_username") or ""),
+                            "retweeter_screen_name": str(item.get("retweeter_screen_name") or ""),
+                        }
+                        pending_items.append(saved_item)
+                        known_items[tweet_id] = saved_item
+                    saved_item = known_items[tweet_id]
+                    if (reserve_llm == (username, tweet_id)
+                            and saved_item.get("llm_translation_attempted") is not True):
+                        saved_item["llm_translation_attempted"] = True
+                        llm_reserved = True
                 if pending_items != author_info.get("pending_tweet_items", []):
                     if pending_items:
                         author_info["pending_tweet_items"] = pending_items
@@ -625,6 +635,7 @@ class SubscriptionService:
                     changed = True
             if changed or history_changed:
                 await self.save_all(subs)
+            return llm_reserved
 
     @staticmethod
     def pending_tweet_items(author_info: dict) -> list[dict]:

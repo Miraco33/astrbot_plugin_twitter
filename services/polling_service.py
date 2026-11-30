@@ -428,6 +428,7 @@ class PollingService:
                         tweet_info,
                         cycle=cycle,
                         pending_tweet_items=retry_window,
+                        retry_item=item,
                         include_retweets=self.settings.include_retweets,
                     )
                 except (Exception, asyncio.CancelledError):

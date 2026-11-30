@@ -6,6 +6,7 @@ import asyncio
 import copy
 import sys
 import types
+from dataclasses import replace
 
 import pytest
 
@@ -327,10 +328,9 @@ async def test_blocked_translation_still_delivers_and_commits_cursors(
         previous = store.get(key, {})
         store[key] = copy.deepcopy(data)
         if key == "twitter_subs":
-            assert sent_text  # 原文送达之后才能保存处理结果。
-            # History-only writes are not cursor checkpoints.
             if any(info["since_id"] != previous[user]["since_id"]
                    for user, info in data.items()):
+                assert sent_text  # 预留翻译可先落盘，游标仍在送达后才能推进。
                 checkpoints.append(copy.deepcopy(data))
 
     async def no_delay(_seconds):
@@ -377,6 +377,97 @@ async def test_blocked_translation_still_delivers_and_commits_cursors(
     context.block = False
     await polling.check_all()
     assert len(context.calls) == 8
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("collective", [False, True])
+@pytest.mark.parametrize("reload_plugin", [False, True])
+@pytest.mark.parametrize("translation_fails", [False, True])
+async def test_delivery_retries_do_not_repeat_llm_calls(
+    plugin_env, monkeypatch, collective, reload_plugin, translation_fails,
+):
+    _module, make, store, _sent, _fail = plugin_env
+    target = "qq-bot:GroupMessage:1"
+    store["twitter_subs"] = {"tester": {"since_id": "100", "subscribers": {target: {}}}}
+    calls = []
+    delivered = []
+    online = False
+
+    async def timeline(_username, since):
+        return [
+            {"tweet_id": "101", "username": "tester"},
+            {"tweet_id": "102", "username": "tester"},
+        ] if since == "100" else []
+
+    async def detail(username, tweet_id):
+        return {"tweet_id": tweet_id, "username": username, "text": f"orig-{tweet_id}"}
+
+    async def llm_generate(**request):
+        tweet_id = request["prompt"].split("-")[-1]
+        assert any(
+            item["tweet_id"] == tweet_id and item.get("llm_translation_attempted") is True
+            for item in store["twitter_subs"]["tester"]["pending_tweet_items"]
+        )
+        calls.append(request["prompt"])
+        if translation_fails:
+            raise OSError("provider unavailable")
+        return types.SimpleNamespace(completion_text=f"translated-{tweet_id}")
+
+    async def send(_umo, chain):
+        if not online:
+            raise ConnectionError("OneBot offline")
+        for part in chain.chain:
+            parts = [p for node in part.nodes for p in node.content] if isinstance(part, Nodes) else [part]
+            delivered.extend(p.text for p in parts if isinstance(p, Plain))
+        return True
+
+    async def no_delay(_seconds):
+        pass
+
+    def create_plugin():
+        plugin = make(collective=collective)
+        plugin.message_service.settings = replace(
+            plugin.message_service.settings, translate_enabled=True, translate_provider_id="test-provider",
+        )
+        plugin.delivery_service.settings = replace(plugin.delivery_service.settings, use_node=collective)
+        plugin.context.get_provider_by_id = lambda _id: object()
+        plugin.context.llm_generate = llm_generate
+        plugin.context.send_message = send
+        plugin.twitter_api.get_user_timeline_items = timeline
+        plugin.twitter_api.get_tweet = detail
+        return plugin
+
+    plugin = create_plugin()
+    polling_module = sys.modules[type(plugin.polling_service).__module__]
+    translation_module = sys.modules[type(plugin.message_service).__module__]
+    delivery_module = sys.modules[type(plugin.delivery_service).__module__]
+    fast_clock = types.SimpleNamespace(sleep=no_delay, CancelledError=asyncio.CancelledError)
+    monkeypatch.setattr(polling_module, "asyncio", fast_clock)
+    monkeypatch.setattr(delivery_module, "asyncio", fast_clock)
+    monkeypatch.setattr(translation_module, "asyncio", types.SimpleNamespace(
+        sleep=no_delay, wait_for=asyncio.wait_for, get_running_loop=asyncio.get_running_loop,
+        TimeoutError=asyncio.TimeoutError,
+    ))
+
+    await plugin.polling_service.check_all()
+    first_attempt = calls.copy()
+    assert first_attempt.count("orig-101") == (2 if translation_fails else 1)
+    assert store["twitter_subs"]["tester"]["since_id"] == "100"
+    if reload_plugin:
+        plugin = create_plugin()
+    for _round in range(3):
+        await plugin.polling_service.check_all()
+    assert calls == first_attempt
+    assert store["twitter_subs"]["tester"]["since_id"] == "100"
+
+    online = True
+    await plugin.polling_service.check_all()
+    assert calls.count("orig-101") == first_attempt.count("orig-101")
+    assert calls.count("orig-102") == (2 if translation_fails else 1)
+    assert store["twitter_subs"]["tester"]["since_id"] == "102"
+    assert "pending_tweet_items" not in store["twitter_subs"]["tester"]
+    expected = "orig-101" if reload_plugin or translation_fails else "translated-101"
+    assert expected in "\n".join(delivered)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("provider, result, expected", [
