@@ -1944,6 +1944,45 @@ def review_retry_plugin_factory(provider_plugin_module):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("transport", ["plain", "node", "collective"])
+async def test_poll_limit_preserves_unprocessed_items_after_reload(review_retry_plugin_factory, transport):
+    store = {"twitter_subs": {"tester": {
+        "since_id": "100", "subscribers": {"session": {"status": True}},
+    }}}
+    timeline_calls = []
+    details = []
+    sent = []
+
+    async def timeline(username, since_id):
+        timeline_calls.append(since_id)
+        if len(timeline_calls) > 1:
+            return []
+        return [{"tweet_id": "102", "username": "original", "is_retweet": True,
+                 "retweeter_username": username}, {"tweet_id": "101", "username": username}]
+
+    async def get_tweet(username, tweet_id):
+        details.append((username, tweet_id))
+        return {"status": True, "tweet_id": tweet_id, "username": username, "text": "body"}
+
+    async def send_message(umo, _message):
+        sent.append(umo)
+        return True
+
+    for cursor in ("101", "102"):
+        plugin = review_retry_plugin_factory(store, send_message, transport=transport, max_tweets=1)
+        plugin.twitter_api.get_user_timeline_items = timeline
+        plugin.twitter_api.get_tweet = get_tweet
+        assert await plugin.polling_service.check_user("tester", copy.deepcopy(store["twitter_subs"]["tester"]))
+        await plugin.polling_service.flush_pending_collective()
+        assert store["twitter_subs"]["tester"]["since_id"] == cursor
+
+    assert timeline_calls == ["100"]
+    assert details == [("tester", "101"), ("original", "102")]
+    assert sent == ["session", "session"]
+    assert "pending_tweet_items" not in store["twitter_subs"]["tester"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["plain", "node", "collective"])
 @pytest.mark.parametrize("is_retweet", [False, True])
 async def test_failed_window_survives_sliding_timeline_and_provider_failure(
     review_retry_plugin_factory, transport, is_retweet

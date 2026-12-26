@@ -96,6 +96,7 @@ class PollingService:
         username: str,
         tweet_id: str,
         recent_deliveries: tuple[RecentDelivery, ...] = (),
+        deferred_items: list[dict] | None = None,
     ) -> None:
         """普通模式立即落盘，集体转发模式延迟到实际发送后。"""
         if getattr(self.delivery, "collective_enabled", False):
@@ -106,7 +107,8 @@ class PollingService:
             username,
             [tweet_id],
             tweet_id,
-            **({"recent_deliveries": recent_deliveries} if recent_deliveries else {}),
+            recent_deliveries=recent_deliveries,
+            deferred_items=deferred_items,
         )
         logger.debug(anchor("cursor.commit.result", author=username, tweet=tweet_id, accepted=bool(accepted)))
 
@@ -173,6 +175,7 @@ class PollingService:
                     username,
                     pending_tweet_ids.get(username, []),
                     tweet_id,
+                    deferred_items=pending_tweet_items.get(username),
                     **({"recent_deliveries": tuple(
                         item for item in recent_deliveries if item.username == username
                     )} if recent_deliveries else {}),
@@ -462,8 +465,11 @@ class PollingService:
                     break
 
                 try:
+                    # 达到上限时随游标保存余下窗口，避免下轮时间线滑动后漏推。
+                    at_limit = delivery_result.counts_toward_limit and pushed_count + 1 >= max_tweets
                     await self._record_processed_cursor(
                         username, tweet_id, delivery_result.recent_deliveries,
+                        deferred_items=new_tweet_items[item_index + 1:] if at_limit and not retrying else None,
                     )
                 except (Exception, asyncio.CancelledError):
                     await self._save_partial_deliveries(
