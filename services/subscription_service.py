@@ -604,29 +604,8 @@ class SubscriptionService:
                     continue
                 author_info = subs[key]
                 pending_items = self.pending_tweet_items(author_info)
-                known_items = {str(item["tweet_id"]): item for item in pending_items}
-                for item in items:
-                    # 旧孤立回执的元数据尚未恢复，保留原回执作为重试入口。
-                    if item.get("metadata_missing"):
-                        continue
-                    tweet_id = str(item.get("tweet_id") or "")
-                    if not is_uncommitted(username, tweet_id):
-                        continue
-                    if tweet_id not in known_items:
-                        saved_item = {
-                            "tweet_id": tweet_id,
-                            "username": str(item.get("username") or username),
-                            "is_retweet": bool(item.get("is_retweet")),
-                            "retweeter_username": str(item.get("retweeter_username") or ""),
-                            "retweeter_screen_name": str(item.get("retweeter_screen_name") or ""),
-                        }
-                        pending_items.append(saved_item)
-                        known_items[tweet_id] = saved_item
-                    saved_item = known_items[tweet_id]
-                    if (reserve_llm == (username, tweet_id)
-                            and saved_item.get("llm_translation_attempted") is not True):
-                        saved_item["llm_translation_attempted"] = True
-                        llm_reserved = True
+                if self._merge_pending_items(username, author_info, pending_items, items, reserve_llm):
+                    llm_reserved = True
                 if pending_items != author_info.get("pending_tweet_items", []):
                     if pending_items:
                         author_info["pending_tweet_items"] = pending_items
@@ -636,6 +615,39 @@ class SubscriptionService:
             if changed or history_changed:
                 await self.save_all(subs)
             return llm_reserved
+
+    @staticmethod
+    def _merge_pending_items(
+        username: str, author_info: dict, pending_items: list[dict], items: list[dict],
+        reserve_llm: tuple[str, str] | None = None,
+    ) -> bool:
+        """合并游标之后的条目，保留已写入的翻译标记，返回本次是否取得翻译预留。"""
+        cursor = str(author_info.get("since_id") or "")
+        llm_reserved = False
+        known_items = {str(item["tweet_id"]): item for item in pending_items}
+        for item in items:
+            # 旧孤立回执的元数据尚未恢复，保留原回执作为重试入口。
+            if item.get("metadata_missing"):
+                continue
+            tweet_id = str(item.get("tweet_id") or "")
+            if not tweet_id.isdigit() or (cursor.isdigit() and int(tweet_id) <= int(cursor)):
+                continue
+            if tweet_id not in known_items:
+                saved_item = {
+                    "tweet_id": tweet_id,
+                    "username": str(item.get("username") or username),
+                    "is_retweet": bool(item.get("is_retweet")),
+                    "retweeter_username": str(item.get("retweeter_username") or ""),
+                    "retweeter_screen_name": str(item.get("retweeter_screen_name") or ""),
+                }
+                pending_items.append(saved_item)
+                known_items[tweet_id] = saved_item
+            saved_item = known_items[tweet_id]
+            if (reserve_llm == (username, tweet_id)
+                    and saved_item.get("llm_translation_attempted") is not True):
+                saved_item["llm_translation_attempted"] = True
+                llm_reserved = True
+        return llm_reserved
 
     @staticmethod
     def pending_tweet_items(author_info: dict) -> list[dict]:
@@ -791,8 +803,9 @@ class SubscriptionService:
         since_id: str,
         *,
         recent_deliveries: tuple[RecentDelivery, ...] = (),
+        deferred_items: list[dict] | None = None,
     ) -> bool:
-        """一次 KV 写入提交已处理条目、单调游标及成功会话的历史。"""
+        """一次 KV 写入提交已处理条目、游标、历史及受本轮上限影响的剩余条目。"""
         normalized_ids = [
             str(tweet_id).strip()
             for tweet_id in tweet_ids
@@ -850,6 +863,8 @@ class SubscriptionService:
                     cursor_value is not None and int(item["tweet_id"]) <= cursor_value
                 )
             ]
+            if deferred_items:
+                self._merge_pending_items(username, author_info, remaining_items, deferred_items)
             if remaining_items != pending_items:
                 if remaining_items:
                     author_info["pending_tweet_items"] = remaining_items
