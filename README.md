@@ -124,7 +124,7 @@ QQ 支持普通消息与合并转发，Telegram 按帖子发送文字、照片�
 | 常用配置 | 默认值 | 用途 |
 | --- | --- | --- |
 | `twitter_data_provider` | `nitter` | 选择 `nitter` 或 `fxtwitter` |
-| `twitter_nitter_url` | 空 | 自定义 Nitter 镜像地址；只在 Nitter 模式使用 |
+| `twitter_nitter_url` | 空 | 自定义 Nitter 镜像地址，也可作为免费备用站 |
 | `twitter_fxtwitter_api_base` | `https://api.fxtwitter.com` | FxTwitter API 地址；只在 FxTwitter 模式使用 |
 | `twitter_poll_interval` | `5` | 轮询间隔，单位为分钟 |
 | `twitter_poll_max_tweets_per_user` | `5` | 每位推主每轮最多推送的条数 |
@@ -141,6 +141,7 @@ QQ 支持普通消息与合并转发，Telegram 按帖子发送文字、照片�
 | `twitter_data_provider` | `nitter` | `nitter` 抓取 HTML；`fxtwitter` 读取 JSON API |
 | `twitter_nitter_url` | 空 | 自定义 Nitter 镜像地址 |
 | `twitter_fxtwitter_api_base` | `https://api.fxtwitter.com` | FxTwitter API 基础地址 |
+| `twitter_free_fallback` | `false` | FxTwitter 增量轮询或详情请求失败时尝试免费备用站 |
 | `twitter_proxy` | 空 | 可选代理，例如 `http://127.0.0.1:7890` |
 | `twitter_pre_download_media` | `false` | 配置代理后预下载图片与视频封面；失败时回退原 URL |
 | `twitter_poll_interval` | `5` | 轮询间隔（分钟），建议不低于 3 |
@@ -194,6 +195,8 @@ QQ 支持普通消息与合并转发，Telegram 按帖子发送文字、照片�
 ## 使用前了解
 
 - **Nitter 镜像**：nitter镜像站目前已不可用 2026/8/27；需要自行部署时可参考 [Nitter 项目](https://github.com/zedeus/nitter)及[本地部署教程](https://mib7kzqsrf5.feishu.cn/wiki/O1ztwWl3GiBc4AknKvIcyaKsnFb?from=from_copylink)。
+- **免费备用源**：在基础设置中打开 `twitter_free_fallback` 并重载。每轮优先使用 FxTwitter，增量抓取失败时从第一页重新尝试 `api-canary.fxtwitter.com`、自定义 HTTPS Nitter 根地址和 `nitter.net`。备用站会收到公开账号名或推文 ID。健康检查失败时仍轮询已有订阅。新订阅初始化仍需主源。关闭开关并重载即可停用。
+- **失败处理**：备用时间线每站限时 12 秒，详情限时 8 秒。失败后 FxTwitter 备用站冷却 90 秒，Nitter 冷却 15 分钟。FxTwitter 返回 429 时按数字 Retry-After 延长冷却，未提供秒数时等待 5 分钟。镜像必须能接上原游标，无法确认时保留进度。备用站可能与主源同时故障，无法保证补齐历史。X 翻译仍走主源，失败时发送原文。
 - **FxTwitter 数据**：FxTwitter 是第三方公开 JSON API，并非 X/Twitter 官方 API；接口、限流和可用性由其服务决定，因此随时都有可能像Nitter一样挂掉。也可参考 [FxTwitter 官方仓库（FxEmbed）](https://github.com/FxEmbed/FxEmbed) 自行本地部署，并将 `twitter_fxtwitter_api_base` 设置为自建实例的 API 地址。
 - **截图渲染服务**：若使用插件截图模式，建议使用 AstrBot 官方的 `astrbot-t2i-service`，可使用官方公共服务或自行部署，详见[官方文转图服务部署教程](https://docs.astrbot.app/others/self-host-t2i.html)。
 - **历史补发范围**：每位推主一次最多接纳 500 条推文。达到每轮推送上限后，插件保存本批剩余条目，重载后仍会按旧到新继续处理。尚未接纳、且数据源已删除或不再返回的推文，无法保证补齐。停机时间过长或数据源分页不足也会影响历史补发范围。

@@ -359,6 +359,8 @@ class TwitterPlugin(Star):
             image_quality=self.image_quality,
             provider=self.data_provider,
             fxtwitter_api_base=self.fxtwitter_api_base,
+            free_fallback=bool(self._cfg("basic", "twitter_free_fallback", False)),
+            fallback_nitter_url=self.custom_nitter_url,
         )
         self._provider_ready = False
 
@@ -474,7 +476,9 @@ class TwitterPlugin(Star):
         if self.data_provider == DATA_PROVIDER_FXTWITTER:
             logger.info("当前使用 Twitter 数据源: FxTwitter API")
             await self._refresh_fxtwitter_availability()
-            if not self._provider_ready:
+            if getattr(self.twitter_api, "fallbacks", ()):
+                logger.info("订阅免费备用源已启用，主源失败时按推主切换")
+            elif not self._provider_ready:
                 logger.warning("FxTwitter API 健康检查失败，推文轮询功能暂不可用")
         else:
             logger.info("当前使用 Twitter 数据源: Nitter")
@@ -494,7 +498,7 @@ class TwitterPlugin(Star):
         if should_start_polling:
             self._running = True
             self._poll_task = asyncio.create_task(self._poll_tweets())
-            if self._provider_ready:
+            if self._provider_ready or getattr(self.twitter_api, "fallbacks", ()):
                 logger.info(
                     f"推文轮询已启动，间隔 {self.poll_interval} 分钟"
                 )
@@ -676,8 +680,10 @@ class TwitterPlugin(Star):
 
     async def _poll_tweets(self) -> None:
         """按全局间隔执行轮询。"""
+        has_fallback = bool(getattr(self.twitter_api, "fallbacks", ()))
         wait_before_poll = (
-            self.data_provider == DATA_PROVIDER_FXTWITTER
+            not has_fallback
+            and self.data_provider == DATA_PROVIDER_FXTWITTER
             and not self._provider_ready
         )
         while self._running:
@@ -690,6 +696,7 @@ class TwitterPlugin(Star):
             if (
                 self.data_provider == DATA_PROVIDER_FXTWITTER
                 and not self._provider_ready
+                and not has_fallback
             ):
                 if not await self._refresh_fxtwitter_availability():
                     continue

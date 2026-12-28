@@ -393,6 +393,19 @@ class NitterProviderMixin:
                 )
 
             soup = BeautifulSoup(resp.text, "html.parser")
+            if self._is_backup:
+                # 单页镜像无法证明跨页完整性，必须看到上次处理的原帖 ID。
+                rows = self._parse_timeline_items(soup, username)
+                nodes = soup.select("div.timeline-item:not(:has(.pinned, .icon-pin))")
+                if (
+                    not rows or len(rows) != len(nodes)
+                    or not any(row["tweet_id"] == since_id for row in rows)
+                    or any(not row["is_retweet"] and row["username"].lower() != username.lower()
+                           for row in rows)
+                ):
+                    raise TwitterTimelineError("备用镜像缺少有效时间线或上次游标")
+                unique = {row["tweet_id"]: row for row in rows if int(row["tweet_id"]) > int(since_id)}
+                return self._finalize_fxtwitter_items(list(unique.values()), int(since_id), limit)
             return self._parse_timeline_items(
                 soup,
                 username=username,
@@ -430,6 +443,12 @@ class NitterProviderMixin:
             if not main_tweet:
                 logger.warning(f"未找到 div.main-tweet 容器: {nitter_url}")
                 return result
+
+            if self._is_backup:
+                link = main_tweet.select_one(".tweet-date a[href]")
+                path = urlsplit(link["href"]).path if link else ""
+                if path.lower() != f"/{username}/status/{tweet_id}".lower():
+                    return result
 
             # 获取显示名称
             fullname_elem = main_tweet.select_one("a.fullname")

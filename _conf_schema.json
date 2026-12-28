@@ -9,13 +9,19 @@
         "type": "string",
         "default": "nitter",
         "options": ["nitter", "fxtwitter"],
-        "hint": "nitter=保持原有 Nitter HTML 抓取；fxtwitter=通过 FxTwitter JSON API 获取用户和推文。切换到 fxtwitter 后不会检测或访问 Nitter 镜像。"
+        "hint": "nitter=保持原有 Nitter HTML 抓取；fxtwitter=通过 FxTwitter JSON API 获取用户和推文。仅开启免费备用源时，FxTwitter 模式才会访问 Nitter。"
       },
       "twitter_fxtwitter_api_base": {
         "description": "FxTwitter 地址",
         "type": "string",
         "default": "https://api.fxtwitter.com",
         "hint": "FxTwitter 地址，末尾斜杠会自动清理。默认：https://api.fxtwitter.com"
+      },
+      "twitter_free_fallback": {
+        "description": "订阅失败时尝试免费备用源",
+        "type": "bool",
+        "default": false,
+        "hint": "仅 FxTwitter 模式。主源失败时会将公开推主名发送到 api-canary.fxtwitter.com、配置的 HTTPS Nitter 站和 nitter.net。备用站也可能不可用。"
       },
       "twitter_nitter_url": {
         "description": "Nitter 地址",

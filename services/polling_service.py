@@ -245,6 +245,7 @@ class PollingService:
             if (
                 self.settings.data_provider == DATA_PROVIDER_FXTWITTER
                 and not bool(getattr(self.twitter_api, "is_ready", True))
+                and not getattr(self.twitter_api, "fallbacks", ())
             ):
                 logger.warning(
                     "FxTwitter API 当前不可用，停止检查本轮剩余推主"

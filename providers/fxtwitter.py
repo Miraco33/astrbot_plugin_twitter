@@ -3,7 +3,7 @@
 import asyncio
 import re
 from datetime import datetime
-from time import perf_counter
+from time import monotonic, perf_counter
 from typing import Any, Optional
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
@@ -41,7 +41,9 @@ class FxTwitterProviderMixin:
     ) -> Optional[dict]:
         """请求 FxTwitter JSON，统一处理超时、限流、5xx 与解码错误。"""
         url = f"{self.fxtwitter_api_base}/{str(path or '').lstrip('/')}"
-        attempts = max(1, int(retries))
+        if monotonic() < self._retry_after:
+            return None
+        attempts = 1 if self._is_backup else max(1, int(retries))
 
         for attempt in range(attempts):
             client = await self._get_client()
@@ -77,6 +79,9 @@ class FxTwitterProviderMixin:
 
             if resp.status_code == 429:
                 retry_after = str(resp.headers.get("Retry-After") or "").strip()
+                if self.fallbacks or self._is_backup:
+                    delay = int(retry_after) if re.fullmatch(r"[0-9]{1,8}", retry_after) else 300
+                    self._retry_after = monotonic() + max(60, delay)
                 suffix = f"，Retry-After={retry_after}" if retry_after else ""
                 logger.warning(f"FxTwitter API 触发限流: {url}{suffix}")
                 self.provider_ready = False
@@ -288,6 +293,22 @@ class FxTwitterProviderMixin:
                 )
 
             statuses = self._flatten_fxtwitter_results(raw_results)
+            if self._is_backup and (
+                not statuses or any(
+                    not isinstance(entry, dict) or entry.get("type") not in ("thread", "status")
+                    for entry in raw_results
+                ) or any(
+                    not str(row.get("id") or "").isdigit()
+                    or not isinstance(row.get("author"), dict)
+                    or not row["author"].get("screen_name")
+                    or not any(row.get(k) for k in ("text", "media", "quote", "article", "poll"))
+                    or not isinstance(row.get("reposted_by") or {}, dict)
+                    or str((row.get("reposted_by") or row["author"]).get("screen_name") or "")
+                    .lstrip("@").lower() != username.lower()
+                    for row in statuses
+                )
+            ):
+                raise FxTwitterTimelineError("备用时间线为空或作者不匹配")
             for status in statuses:
                 tweet_id = str(status.get("id") or "")
                 if not tweet_id or tweet_id in seen_ids or status.get("is_pinned") is True:
@@ -350,7 +371,7 @@ class FxTwitterProviderMixin:
                 )
             previous_cursor, cursor = cursor, next_cursor
 
-        if since_int is not None and not boundary_found and not timeline_exhausted:
+        if since_int is not None and not boundary_found and (self._is_backup or not timeline_exhausted):
             raise FxTwitterTimelineError(
                 f"获取 @{username} 的 FxTwitter 时间线失败："
                 f"在 {self.fxtwitter_max_pages} 页内尚未找到上次游标"
@@ -651,6 +672,12 @@ class FxTwitterProviderMixin:
         if not isinstance(status, dict) or status.get("type") != "status":
             return result
 
+        if self._is_backup and (
+            str(status.get("id")) != tweet_id
+            or not isinstance(status.get("author"), dict)
+            or not status["author"].get("screen_name")
+        ):
+            return result
         self._cache_fxtwitter_status(status)
         return self._adapt_fxtwitter_status(status, username, tweet_id)
 

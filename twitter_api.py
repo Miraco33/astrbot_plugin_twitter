@@ -4,7 +4,9 @@ import asyncio
 import base64
 import re
 from collections import OrderedDict
+from time import monotonic
 from typing import Optional
+from urllib.parse import urlsplit
 
 import httpx
 from astrbot.api import logger
@@ -46,6 +48,8 @@ class TwitterAPI(NitterProviderMixin, FxTwitterProviderMixin):
         fxtwitter_api_base: str = DEFAULT_FXTWITTER_API_BASE,
         fxtwitter_max_pages: int = FXTWITTER_MAX_TIMELINE_PAGES,
         fxtwitter_max_items: int = FXTWITTER_MAX_TIMELINE_ITEMS,
+        free_fallback: bool = False,
+        fallback_nitter_url: str = "",
     ):
         self.proxy = proxy
         self.nitter_url = nitter_url
@@ -64,6 +68,26 @@ class TwitterAPI(NitterProviderMixin, FxTwitterProviderMixin):
         self._client: Optional[httpx.AsyncClient] = None
         self._client_lock = asyncio.Lock()
         self._status_cache: OrderedDict[str, dict] = OrderedDict()
+        self.fallbacks: list[TwitterAPI] = []
+        self._retry_after = 0.0
+        self._is_backup = False
+        if free_fallback and self.provider == DATA_PROVIDER_FXTWITTER:
+            canary = "https://api-canary.fxtwitter.com"
+            if self.fxtwitter_api_base.lower() != canary:
+                self.fallbacks.append(TwitterAPI(
+                    proxy=proxy, image_quality=self.image_quality,
+                    provider=DATA_PROVIDER_FXTWITTER, fxtwitter_api_base=canary,
+                    fxtwitter_max_pages=self.fxtwitter_max_pages,
+                    fxtwitter_max_items=self.fxtwitter_max_items,
+                ))
+            for url in dict.fromkeys([fallback_nitter_url.rstrip("/"), *WEBSITE_LIST]):
+                if not re.fullmatch(r"https://[a-zA-Z0-9.-]+(?::[0-9]{1,5})?", url):
+                    continue
+                self.fallbacks.append(TwitterAPI(
+                    proxy=proxy, image_quality=self.image_quality, nitter_url=url,
+                ))
+            for source in self.fallbacks:
+                source._is_backup = True
 
     @property
     def is_ready(self) -> bool:
@@ -193,6 +217,8 @@ class TwitterAPI(NitterProviderMixin, FxTwitterProviderMixin):
 
     async def close(self):
         """关闭 HTTP 客户端"""
+        for source in self.fallbacks:
+            await source.close()
         async with self._client_lock:
             client = self._client
             self._client = None
@@ -291,10 +317,54 @@ class TwitterAPI(NitterProviderMixin, FxTwitterProviderMixin):
     ) -> list[dict]:
         """获取时间线条目，包含转帖元数据。"""
         if self.provider == DATA_PROVIDER_FXTWITTER:
-            return await self._get_fxtwitter_timeline_items(
-                username, since_id=since_id, limit=limit, first_page_only=first_page_only,
-            )
+            try:
+                return await self._get_fxtwitter_timeline_items(
+                    username, since_id=since_id, limit=limit, first_page_only=first_page_only,
+                )
+            except TwitterTimelineError:
+                if not self.fallbacks or not str(since_id).isdigit() or first_page_only:
+                    raise
+                items = await self._try_fallbacks(username, since_id=str(since_id), limit=limit)
+                if items is None:
+                    raise
+                return items
         return await self._get_nitter_timeline_items(username, since_id=since_id, limit=limit)
+
+    async def _try_fallbacks(
+        self, username: str, *, since_id: str = "", limit: int = 0, tweet_id: str = "",
+    ) -> list[dict] | dict | None:
+        """每个备用站单独限时和冷却，不改变主源或提交游标。"""
+        if not re.fullmatch(r"[A-Za-z0-9_]{1,15}", username):
+            return None
+        for source in self.fallbacks:
+            if monotonic() < source._retry_after:
+                continue
+            domain = urlsplit(source.nitter_url or source.fxtwitter_api_base).hostname
+            try:
+                if tweet_id:
+                    result = await asyncio.wait_for(source.get_tweet(username, tweet_id), 8)
+                    if not result.get("status") or not any(
+                        result.get(key) for key in ("text", "images", "videos", "quote", "article")
+                    ):
+                        raise TwitterTimelineError("详情不可用")
+                else:
+                    result = await asyncio.wait_for(
+                        source.get_user_timeline_items(username, since_id, limit), 12,
+                    )
+                    # 复用备用时间线已获取的正文，避免详情再次依赖故障主源。
+                    for item in result:
+                        status = source._status_cache.get(item["tweet_id"])
+                        if status:
+                            self._cache_fxtwitter_status(status)
+            except (TwitterTimelineError, asyncio.TimeoutError, httpx.HTTPError) as exc:  # noqa: UP041 - Python 3.10
+                source._retry_after = max(
+                    source._retry_after, monotonic() + (900 if source.nitter_url else 90),
+                )
+                logger.warning(f"Twitter 备用源 {domain} 暂不可用，进入冷却: {type(exc).__name__}")
+                continue
+            logger.info(f"Twitter 备用源 {domain} 获取{'详情' if tweet_id else '时间线'}成功")
+            return result
+        return None
 
     @staticmethod
     def _empty_tweet_result(username: str, tweet_id: str) -> dict:
@@ -327,7 +397,10 @@ class TwitterAPI(NitterProviderMixin, FxTwitterProviderMixin):
     async def get_tweet(self, username: str, tweet_id: str) -> dict:
         """获取推文详情，保持两个数据源共用的返回结构。"""
         if self.provider == DATA_PROVIDER_FXTWITTER:
-            return await self._get_fxtwitter_tweet(username, tweet_id)
+            result = await self._get_fxtwitter_tweet(username, tweet_id)
+            if self.fallbacks and not result.get("status") and str(tweet_id).isdigit():
+                return await self._try_fallbacks(username, tweet_id=str(tweet_id)) or result
+            return result
         return await self._get_nitter_tweet(username, tweet_id)
 
 
