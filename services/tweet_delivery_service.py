@@ -132,6 +132,13 @@ class TweetDeliveryService:
         self._collected_skips.clear()
 
     @staticmethod
+    def _use_nodes(chain: list, enabled: bool) -> bool:
+        if not enabled or not getattr(chain, "compact", False):
+            return enabled
+        return any(isinstance(part, Comp.Image) and
+                   all(part is not card for card in chain.required_images) for part in chain)
+
+    @staticmethod
     def split_chain_for_nodes(
         chain: list,
         nickname: str,
@@ -150,6 +157,10 @@ class TweetDeliveryService:
         for component in chain:
             if isinstance(component, Comp.Video):
                 video_parts.append(component)
+            elif getattr(chain, "compact", False) and any(
+                component is image for image in chain.required_images
+            ):
+                text_parts.append(component)
             elif isinstance(component, Comp.Image) and not getattr(chain, "group_as_single_node", False):
                 flush_text_parts()
                 nodes.append(Node(content=[component], name=nickname))
@@ -203,7 +214,7 @@ class TweetDeliveryService:
     ) -> PreparedDelivery:
         """为测试指令和链接识别准备一致的主消息与视频列表。"""
         use_nodes = self.settings.use_node if use_node is None else use_node
-        if use_nodes:
+        if self._use_nodes(chain, use_nodes):
             try:
                 nodes, videos = self.split_chain_for_nodes(chain, nickname)
                 primary_chain = [Nodes(nodes)] if nodes else []
@@ -827,7 +838,7 @@ class TweetDeliveryService:
                 record_sent()
                 return True
 
-            if self.settings.use_node and not is_telegram_target(self.context, umo):
+            if self._use_nodes(chain, self.settings.use_node) and not is_telegram_target(self.context, umo):
                 try:
                     nodes, video_parts = self.split_chain_for_nodes(
                         chain,

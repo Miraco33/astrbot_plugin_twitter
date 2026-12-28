@@ -110,6 +110,59 @@ def tweet_card_render_options(context: dict | None = None) -> dict:
     return options
 
 
+def compact_card_html(username: str, tweet: dict, translation: str | None, avatar: str | None) -> str:
+    """双语正文与一层引用。原链接和附件由消息链独立提供。"""
+    from jinja2 import Environment
+
+    def bilingual(part, translated):
+        source = _text(part.get("text"))
+        text = _text(translated) or source
+        original = source if " ".join(source.split()) != " ".join(text.split()) else ""
+        return text, original
+
+    info = build_tweet_card_context(username, tweet)["tweet"]
+    if len(info["date"]) >= 16 and info["date"][4] == "-":
+        info["date"] = info["date"][:16].replace("-", "/")
+    info["text"], original = bilingual(tweet, translation)
+    context = None
+    part = tweet.get("quote") or tweet.get("replying_to")
+    if part:
+        body, source = bilingual(part, part.get("translated_text"))
+        context = {
+            "label": "引用" if tweet.get("quote") else "回复",
+            "username": _handle(part.get("username") or part.get("screen_name")),
+            "text": body,
+            "original": source,
+        }
+    template = TWEET_CARD_TEMPLATE_PATH.with_name("compact_card.html").read_text(encoding="utf-8")
+    return Environment(autoescape=True).from_string(template).render(
+        tweet=info, original=original, context=context,
+        avatar=avatar if avatar and avatar.startswith("data:image/") else None,
+    )
+
+
+async def render_compact_card(username: str, tweet: dict, translation: str | None, avatar: str | None) -> bytes:
+    """使用本机 Chromium 按内容高度截图，不向远程渲染服务提交推文。"""
+    from playwright.async_api import async_playwright
+
+    html = compact_card_html(username, tweet, translation, avatar)
+    async with async_playwright() as driver:
+        browser = await driver.chromium.launch(headless=True)
+        try:
+            page = await browser.new_page(
+                viewport={"width": 640, "height": 240}, device_scale_factor=1.5,
+                offline=True, java_script_enabled=False,
+            )
+            await page.set_content(html)
+            body = page.locator("body")
+            bounds = await body.bounding_box()
+            if not bounds or bounds["height"] > 8000:
+                raise ValueError("卡片超出单图高度限制")
+            return await body.screenshot(type="png", animations="disabled")
+        finally:
+            await browser.close()
+
+
 def _tweet_has_media(context: dict) -> bool:
     tweet = (context or {}).get("tweet") or {}
     if tweet.get("media"):

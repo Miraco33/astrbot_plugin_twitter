@@ -654,6 +654,22 @@ class FxTwitterProviderMixin:
         self._cache_fxtwitter_status(status)
         return self._adapt_fxtwitter_status(status, username, tweet_id)
 
+    async def get_reply_context(self, status_id: str, lang: str) -> dict | None:
+        """仅取一层公开回复正文，避免把父帖媒体或敏感内容带入推送。"""
+        if self.provider != DATA_PROVIDER_FXTWITTER or not status_id.isdigit():
+            return None
+        payload = await self._request_fxtwitter_json(
+            f"2/status/{status_id}", params={"lang": lang}
+        )
+        status = (payload or {}).get("status") or {}
+        if (status.get("type") != "status" or str(status.get("id")) != status_id
+                or status.get("possibly_sensitive") or not status.get("text")):
+            return None
+        return {
+            "text": status["text"],
+            "translated_text": (status.get("translation") or {}).get("text"),
+        }
+
     async def get_tweet_translation(
         self, username: str, tweet_id: str, lang: str
     ) -> Optional[dict]:

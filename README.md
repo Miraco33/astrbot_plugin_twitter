@@ -128,7 +128,7 @@ QQ 支持普通消息与合并转发，Telegram 按帖子发送文字、照片�
 | `twitter_fxtwitter_api_base` | `https://api.fxtwitter.com` | FxTwitter API 地址；只在 FxTwitter 模式使用 |
 | `twitter_poll_interval` | `5` | 轮询间隔，单位为分钟 |
 | `twitter_poll_max_tweets_per_user` | `5` | 每位推主每轮最多推送的条数 |
-| `twitter_text_render_mode` | `text` | `text` 文字，或 `screenshot` 截图 |
+| `twitter_text_render_mode` | `text` | `text` 文字、`screenshot` 时间线截图或 `compact` 双语卡片 |
 | `twitter_translate_enabled` | `false` | 是否翻译推文正文 |
 
 <details>
@@ -152,7 +152,7 @@ QQ 支持普通消息与合并转发，Telegram 按帖子发送文字、照片�
 | --- | --- | --- |
 | `twitter_use_node` | `true` | QQ 单条推文使用合并转发；Telegram 按帖发送图片相册与文字 |
 | `twitter_no_text` | `false` | 推文含媒体时不输出文字 |
-| `twitter_text_render_mode` | `text` | `text` 文字，或 `screenshot` 截图 |
+| `twitter_text_render_mode` | `text` | `text` 文字、`screenshot` 时间线截图或 `compact` 双语卡片 |
 | `twitter_screenshot_theme` | `dark` | 截图使用 `dark` 或 `light` 主题 |
 | `twitter_send_media_separately` | `true` | 正文或截图之外继续发送原图、视频及视频降级链接 |
 | `twitter_image_quality` | `orig` | `large` 缩略图，或 `orig` 原图 |
@@ -178,6 +178,14 @@ QQ 支持普通消息与合并转发，Telegram 按帖子发送文字、照片�
 | `twitter_translate_timeout_seconds` | `60` | 单条推文翻译的总时限（秒），超时回退原文 |
 | `twitter_translate_custom_prompt_enabled` | `false` | 使用自定义翻译 system prompt；仅选择 LLM 翻译时显示 |
 | `twitter_translate_custom_prompt` | 内置提示词 | 自定义提示词，支持 `{target_lang}` 变量；仅选择 LLM 翻译时显示 |
+
+**QQ 简洁卡片**
+
+选择 `twitter_text_render_mode=compact`，开启 `twitter_use_node`、`twitter_include_tweet_link` 和 `twitter_send_media_separately`，关闭 `twitter_no_text` 与 `twitter_collective_forward`。使用 FxTwitter 时可选 `twitter_translate_method=x`、`twitter_translate_native_lang=zh` 并开启翻译。
+
+- 普通推文把图片卡片和可点击的原帖链接放进同一条 QQ 消息。主帖或引用有独立图片时，合并转发的首条保留卡片和链接，后续每条一张原图。视频沿用独立发送策略。
+- 卡片使用浅色背景，译文在上，原文在下。内容相同时只显示一次。优先展示引用，否则 X 翻译模式会尝试读取一层回复正文，最多等待 5 秒，无法读取时仅标注回复对象。
+- 本地渲染需要现有的 Jinja2、Playwright 和 Chromium。渲染失败会记录警告并沿用文字回退。X Article 继续使用原有分页截图。此模式不改变订阅和轮询进度。
 
 **翻译方式说明**：X 自带翻译仅支持 FxTwitter 数据源；使用 Nitter 时选择此方式不翻译。接口未返回译文或翻译失败时保留原文，不自动调用 LLM。上游不支持 **X Article 长文章正文翻译**，文章正文仍显示原文；如需翻译文章，请选择 LLM 翻译并配置可用的 Provider。
 

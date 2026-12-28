@@ -69,8 +69,8 @@
         "description": "推文正文渲染方式",
         "type": "string",
         "default": "text",
-        "options": ["text", "screenshot"],
-        "hint": "text=普通文字推送；screenshot=使用 AstrBot html_render 渲染 X 官方暗色时间线风格截图"
+        "options": ["text", "screenshot", "compact"],
+        "hint": "text=普通文字推送；screenshot=时间线截图，compact=本地双语卡片，QQ 有原图时才合并转发。需 Playwright 和 Chromium，建议开启原链接及单独发送媒体，关闭集体转发"
       },
       "twitter_screenshot_theme": {
         "description": "截图模式主题",

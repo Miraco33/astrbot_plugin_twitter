@@ -33,6 +33,7 @@ class TweetMessageChain(list):
         super().__init__(components)
         self.required_images = tuple(required_images)
         self.group_as_single_node = group_as_single_node
+        self.compact = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,6 +98,7 @@ class TweetMessageService:
         self.html_render = html_render
         self.settings = settings
         self.avatar_cache = avatar_cache
+        self._card_lock = asyncio.Lock() if settings.text_render_mode == "compact" else None
 
     @staticmethod
     def build_nickname(username: str, screen_name: str) -> str:
@@ -259,7 +261,10 @@ class TweetMessageService:
             return None, None
 
         if self.settings.translate_method == "x":
-            return await self._translate_native(tweet_info)
+            translation = await self._translate_native(tweet_info)
+            if self.settings.text_render_mode == "compact":
+                await self._load_reply(tweet_info)
+            return translation
 
         original_text = str(tweet_info.get("text") or "")
         quote_text = str(quote.get("text") or "")
@@ -322,6 +327,22 @@ class TweetMessageService:
             f"失败回退: {failed}，本轮跳过: {skipped}"
         )
         return translated_text, translate_model
+
+    async def _load_reply(self, tweet: dict) -> None:
+        reply = tweet.get("replying_to") or {}
+        parent = str(reply.get("status") or "")
+        if (not parent.isdigit() or tweet.get("quote") or reply.get("text")
+                or self.twitter_api.provider != "fxtwitter"):
+            return
+        try:
+            context = await asyncio.wait_for(
+                self.twitter_api.get_reply_context(parent, self.settings.translate_native_lang),
+                timeout=5,
+            )
+            if context:
+                tweet["replying_to"] = {**reply, **context}
+        except (TimeoutError, ValueError, TypeError, AttributeError, RuntimeError, OSError) as exc:
+            logger.warning(f"回复上下文不可用，仅显示回复对象: {type(exc).__name__}")
 
     async def _translate_native(self, tweet: dict) -> tuple[str | None, str | None]:
         """X 翻译仅用于 FxTwitter；不可用时保留原文，不调用 LLM。"""
@@ -640,7 +661,7 @@ class TweetMessageService:
         video_max_size_mb: int | None = None,
     ) -> list:
         """按当前文本渲染模式构建推文消息链。"""
-        if self.settings.text_render_mode != "screenshot":
+        if self.settings.text_render_mode not in ("screenshot", "compact"):
             return await self.build_tweet_chain(
                 username,
                 tweet_info,
@@ -651,6 +672,12 @@ class TweetMessageService:
             )
 
         try:
+            if (self.settings.text_render_mode == "compact"
+                    and not tweet_info.get("article")
+                    and not (tweet_info.get("quote") or {}).get("article")):
+                return await self._compact_chain(
+                    username, tweet_info, translated_text, video_max_size_mb,
+                )
             return await self.build_screenshot_tweet_chain(
                 username,
                 tweet_info,
@@ -672,6 +699,30 @@ class TweetMessageService:
                 translate_model=translate_model,
                 video_max_size_mb=video_max_size_mb,
             )
+
+    async def _compact_chain(self, username, tweet, translation, video_limit):
+        from ..twitter_renderer import render_compact_card
+
+        chain = TweetMessageChain()
+        chain.compact = True
+        if not (self.settings.no_text and self.tweet_has_media(tweet)):
+            avatar = await self.avatar_cache.get(tweet.get("avatar")) if self.avatar_cache else None
+            async with self._card_lock:
+                png = await asyncio.wait_for(
+                    render_compact_card(username, tweet, translation, avatar), timeout=25,
+                )
+            if not png:
+                raise RuntimeError("empty compact card")
+            card = Comp.Image.fromBytes(png)
+            chain.append(card)
+            chain.required_images = (card,)
+        link = self.tweet_link_component(tweet, username)
+        if link is not None:
+            if chain:
+                link = Comp.Plain("\n" + link.text)
+            chain.append(link)
+        await self.append_tweet_media(chain, tweet, video_max_size_mb=video_limit)
+        return chain
 
     async def build_screenshot_tweet_chain(
         self,

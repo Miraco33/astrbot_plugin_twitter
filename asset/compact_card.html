@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:">
+<style>
+* { box-sizing:border-box }
+body { margin:0; width:640px; font:21px/1.48 "Segoe UI",Arial,"Microsoft YaHei","Noto Sans CJK SC",sans-serif; color:#11273f; background:#fff; overflow-wrap:anywhere }
+header { display:flex; align-items:center; gap:14px; padding:20px 26px 32px; color:white; background:linear-gradient(111deg,#10294c,#17467a 75%,#205782); position:relative; overflow:hidden }
+header:after { content:""; position:absolute; width:190px; height:190px; border:1px solid #ffffff24; border-radius:50%; right:-54px; bottom:-146px; box-shadow:0 0 0 17px #ffffff08,0 0 0 40px #ffffff07 }
+.avatar { flex:none; width:54px; height:54px; border-radius:50%; border:2px solid #dcecff; background:#dcecff; color:#154575; text-align:center; font:bold 27px/50px Arial; object-fit:cover }
+.identity { min-width:0; flex:1 }
+.name { display:flex; align-items:center; gap:8px; font-size:23px; line-height:1.25; font-weight:700 }
+.name span { overflow:hidden; white-space:nowrap; text-overflow:ellipsis }
+.check { background:#3ca9ff; font:700 14px/19px Arial; text-align:center; width:19px; flex:none; border-radius:50% }
+.handle,time { color:#d2e4ff; font-size:16px; font-variant-numeric:tabular-nums }
+time { align-self:center; white-space:nowrap }
+main { position:relative; margin-top:-14px; border-radius:16px 16px 0 0; padding:21px 27px 24px; background:white }
+p { margin:0; white-space:pre-wrap }
+.primary { font-size:24px; font-weight:500 }
+.original { margin-top:9px; color:#506688; font-size:19px; line-height:1.4 }
+aside { margin-top:17px; border-radius:11px; background:#eff5fc; padding:13px 17px 16px }
+.label { color:#2462a6; font-weight:600; font-size:16px }
+aside p { font-size:20px; margin-top:5px }
+aside .original { margin-top:5px; font-size:17px }
+.repost { margin-bottom:8px }
+</style>
+<header>
+{% if avatar %}<img class="avatar" src="{{ avatar }}" alt="">{% else %}<div class="avatar">{{ tweet.name[:1]|upper }}</div>{% endif %}
+<div class="identity"><div class="name"><span>{{ tweet.name }}</span>{% if tweet.verified %}<b class="check">✓</b>{% endif %}</div><div class="handle">@{{ tweet.username }}</div></div>
+<time>{{ tweet.date }}</time>
+</header>
+<main>
+{% if tweet.retweet_label %}<p class="label repost">{{ tweet.retweet_label }}</p>{% endif %}
+{% if tweet.text %}<p class="primary" dir="auto">{{ tweet.text }}</p>{% elif not context %}<p class="label">分享了媒体</p>{% endif %}
+{% if original %}<p class="original" dir="auto">{{ original }}</p>{% endif %}
+{% if context %}<aside><div class="label">{{ context.label }} @{{ context.username }}</div>
+{% if context.text %}<p dir="auto">{{ context.text }}</p>{% endif %}
+{% if context.original %}<p class="original" dir="auto">{{ context.original }}</p>{% endif %}
+</aside>{% endif %}
+</main>
+</html>
